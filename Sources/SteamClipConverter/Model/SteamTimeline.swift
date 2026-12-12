@@ -25,7 +25,7 @@ enum SteamTimeline {
     /// from the schema Steam cached for the clip's game.
     static func markers(for clip: Clip, achievements: [String: String]? = nil) -> [ClipMarker] {
         let root = clip.url.deletingLastPathComponent().deletingLastPathComponent()
-        guard let placement = index(at: root)[clip.id],
+        guard let placement = index(at: root)[clip.id] ?? history(at: root)[clip.id],
               let timeline = Self.timeline(at: root.appending(path: "timelines/\(placement.timelineID).json"))
         else { return [] }
         let names = achievements ?? AchievementSchema.names(appID: clip.appID)
@@ -52,11 +52,7 @@ enum SteamTimeline {
     /// Recording folder name -> where it sits in its timeline. Cached per root:
     /// every clip in a library shares one index.
     static func index(at root: URL) -> [String: Placement] {
-        let url = root.appending(path: "gamerecording.pb")
-        return cache.value(for: url) {
-            guard let data = try? Data(contentsOf: url) else { return [:] }
-            return parseIndex(data)
-        }
+        index(file: root.appending(path: "gamerecording.pb"))
     }
 
     /// Field numbers, read from real files (Valve publishes no schema):
@@ -75,6 +71,60 @@ enum SteamTimeline {
     }
 
     private static let cache = FileCache<[String: Placement]>()
+
+    // MARK: - .index-history
+
+    /// Recordings that Steam's current index no longer lists, from older
+    /// versions of it. Steam drops a recording from the index when its buffer
+    /// deletes the video, and a rebuilt machine starts a fresh index. An
+    /// archive that only adds files keeps those videos and their timelines,
+    /// but not the index entries that place them, so an uploader may save
+    /// each version of the index beside the library:
+    ///
+    ///     <parent>/<library>/gamerecording.pb
+    ///     <parent>/.index-history/<library>/gamerecording-<yyyyMMdd-HHmmss>-<hash>.pb
+    ///
+    /// The folder sits outside the library so that nothing scanning the
+    /// library can take an old index for the current one. The time is UTC, so
+    /// names sort oldest to newest, and the newest version that lists a
+    /// recording wins. Two versions saved in the same second sort by their
+    /// hash instead, which is harmless: Steam fixes a recording's timeline
+    /// and offset when it records it, and later versions only add or drop
+    /// recordings, so every version that lists one places it the same way.
+    /// Empty when there is no such folder, as on a Mac's own Steam library.
+    static func history(at root: URL) -> [String: Placement] {
+        let folder = root.deletingLastPathComponent()
+            .appending(path: ".index-history", directoryHint: .isDirectory)
+            .appending(path: root.lastPathComponent, directoryHint: .isDirectory)
+        let names = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path(percentEncoded: false))) ?? [])
+            .filter(isHistoryName)
+            .sorted()
+        guard !names.isEmpty else { return [:] }
+        return historyCache.value(for: folder, names: names) {
+            var merged: [String: Placement] = [:]
+            for name in names {
+                // Each file goes through the same per-file cache as the
+                // current index, so adding a version re-reads only that one.
+                merged.merge(index(file: folder.appending(path: name))) { _, newer in newer }
+            }
+            return merged
+        }
+    }
+
+    /// `gamerecording-20261211-220512-3fa9c0d1e2b4.pb`, and nothing else in
+    /// the folder: a stray file must not sort in among the versions.
+    static func isHistoryName(_ name: String) -> Bool {
+        name.wholeMatch(of: #/gamerecording-\d{8}-\d{6}-[0-9A-Fa-f]+\.pb/#) != nil
+    }
+
+    private static func index(file url: URL) -> [String: Placement] {
+        cache.value(for: url) {
+            guard let data = try? Data(contentsOf: url) else { return [:] }
+            return parseIndex(data)
+        }
+    }
+
+    private static let historyCache = ListingCache<[String: Placement]>()
 
     // MARK: - timelines/<id>.json
 
@@ -258,6 +308,23 @@ final class FileCache<Value>: @unchecked Sendable {
         if let hit = entries[url], hit.modified == modified { return hit.value }
         let value = load()
         entries[url] = (modified, value)
+        return value
+    }
+}
+
+/// Builds a value from a folder's files once per set of file names. A
+/// folder's own modification date is not a reliable signal on every file
+/// system (cloud-synced folders among them), and the names here carry a
+/// content hash, so a changed list is a changed folder.
+final class ListingCache<Value>: @unchecked Sendable {
+    private var entries: [URL: (names: [String], value: Value)] = [:]
+    private let lock = NSLock()
+
+    func value(for folder: URL, names: [String], load: () -> Value) -> Value {
+        lock.lock(); defer { lock.unlock() }
+        if let hit = entries[folder], hit.names == names { return hit.value }
+        let value = load()
+        entries[folder] = (names, value)
         return value
     }
 }

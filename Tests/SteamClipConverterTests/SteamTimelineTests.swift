@@ -182,6 +182,86 @@ final class SteamTimelineTests: XCTestCase {
         XCTAssertEqual(markers[0].time, 740.33, accuracy: 0.001)
     }
 
+    // MARK: - Archived index versions
+
+    /// An archive in the shape an uploader leaves it: `<parent>/<library>/`
+    /// holding Steam's files, `<parent>/.index-history/<library>/` beside it.
+    private struct Archive {
+        let parent: URL
+        var library: URL { parent.appending(path: "steam-lib") }
+        var history: URL { parent.appending(path: ".index-history/steam-lib") }
+
+        init() throws {
+            parent = FileManager.default.temporaryDirectory.appending(path: "history-test-\(UUID().uuidString)")
+            for folder in ["steam-lib/timelines", ".index-history/steam-lib"] {
+                try FileManager.default.createDirectory(at: parent.appending(path: folder), withIntermediateDirectories: true)
+            }
+        }
+
+        /// A recording with a timeline holding one event 50 s into the session.
+        func clip(_ id: String, timeline: String) throws -> Clip {
+            let folder = library.appending(path: "video/\(id)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(#"{"starttime":"0","entries":[{"time":"50000","type":"event","title":"Event"}]}"#.utf8)
+                .write(to: library.appending(path: "timelines/\(timeline).json"))
+            return Clip(id: id, url: folder, appID: "250820", recordedAt: nil, kind: .background, duration: 60,
+                        segmentDuration: 3, videoSegmentCount: 20, byteSize: 0, probe: nil, gameName: nil)
+        }
+    }
+
+    func testARecordingMissingFromTheIndexIsPlacedFromItsNewestArchivedVersion() throws {
+        let archive = try Archive()
+        defer { try? FileManager.default.removeItem(at: archive.parent) }
+        let old = try archive.clip("bg_250820_20261101_100000", timeline: "timeline_old")
+        let current = try archive.clip("bg_250820_20261211_200000", timeline: "timeline_new")
+
+        // Steam's current index has dropped the old recording.
+        try index(timeline: "timeline_new", recordings: [(current.id, 0)])
+            .write(to: archive.library.appending(path: "gamerecording.pb"))
+        // Two archived versions list it. The newer one, by the UTC time in
+        // the name, has the right offset; the older one has a stale one.
+        try index(timeline: "timeline_old", recordings: [(old.id, 1_000)])
+            .write(to: archive.history.appending(path: "gamerecording-20261101-100500-aaaa.pb"))
+        try index(timeline: "timeline_old", recordings: [(old.id, 20_000)])
+            .write(to: archive.history.appending(path: "gamerecording-20261102-090000-bbbb.pb"))
+        // Not a version: must be ignored even though it would sort last.
+        try index(timeline: "timeline_old", recordings: [(old.id, 45_000)])
+            .write(to: archive.history.appending(path: "gamerecording-zz-notes.pb"))
+
+        XCTAssertEqual(SteamTimeline.markers(for: old, achievements: [:]).map(\.time), [30])
+        XCTAssertEqual(SteamTimeline.markers(for: current, achievements: [:]).map(\.time), [50])
+    }
+
+    func testTheCurrentIndexWinsOverArchivedVersions() throws {
+        let archive = try Archive()
+        defer { try? FileManager.default.removeItem(at: archive.parent) }
+        let clip = try archive.clip("bg_250820_20261211_200000", timeline: "timeline_A")
+        try index(timeline: "timeline_A", recordings: [(clip.id, 10_000)])
+            .write(to: archive.library.appending(path: "gamerecording.pb"))
+        try index(timeline: "timeline_A", recordings: [(clip.id, 40_000)])
+            .write(to: archive.history.appending(path: "gamerecording-20261212-000000-cccc.pb"))
+
+        XCTAssertEqual(SteamTimeline.markers(for: clip, achievements: [:]).map(\.time), [40])
+    }
+
+    func testAVersionAddedLaterIsPickedUpOnTheNextLookup() throws {
+        let archive = try Archive()
+        defer { try? FileManager.default.removeItem(at: archive.parent) }
+        let clip = try archive.clip("bg_250820_20261101_100000", timeline: "timeline_B")
+        XCTAssertTrue(SteamTimeline.markers(for: clip, achievements: [:]).isEmpty)
+
+        try index(timeline: "timeline_B", recordings: [(clip.id, 0)])
+            .write(to: archive.history.appending(path: "gamerecording-20261101-100500-dddd.pb"))
+        XCTAssertEqual(SteamTimeline.markers(for: clip, achievements: [:]).map(\.time), [50])
+    }
+
+    func testHistoryNamesMatchOnlyTimestampedVersions() {
+        XCTAssertTrue(SteamTimeline.isHistoryName("gamerecording-20261211-220512-3fa9c0d1e2b4.pb"))
+        XCTAssertFalse(SteamTimeline.isHistoryName("gamerecording.pb"))
+        XCTAssertFalse(SteamTimeline.isHistoryName("gamerecording-20261211-220512-3fa9.pb.partial"))
+        XCTAssertFalse(SteamTimeline.isHistoryName(".gamerecording-20261211-220512-3fa9.pb"))
+    }
+
     // MARK: - Achievement schema
 
     /// Binary KeyValues: type byte, NUL-terminated key, value; 8 closes a section.

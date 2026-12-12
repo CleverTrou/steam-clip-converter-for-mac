@@ -132,6 +132,21 @@ Steam stores this next to the recordings, and the app only reads it:
   and where each one starts within it
 - `timelines/*.json`: one file per session, with the events and their times
 
+Steam drops a recording from `gamerecording.pb` when its buffer deletes the
+video, and a reinstalled machine starts a fresh index. A backup that only adds
+files keeps the old videos and timelines but not the entries that place them.
+To keep their chapters, save each version of the index beside the library
+instead of over it. The app looks there for any recording the current index
+doesn't list, and uses the newest version that lists it:
+
+```text
+<folder>/<library>/gamerecording.pb                  the current index
+<folder>/.index-history/<library>/gamerecording-<yyyyMMdd-HHmmss>-<hash>.pb
+```
+
+The time is UTC. `<hash>` is any hex string, such as a hash of the file, so
+that two versions saved in the same second don't collide.
+
 Only games that call the Timeline API add their own events. The Steam store
 lists them under the **Steam Timeline** feature, and SteamDB can filter your
 library by it. Steam's own "recording failed" entries are skipped. Chapter
