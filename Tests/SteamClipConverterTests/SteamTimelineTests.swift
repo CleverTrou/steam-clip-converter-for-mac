@@ -244,14 +244,44 @@ final class SteamTimelineTests: XCTestCase {
         XCTAssertEqual(SteamTimeline.markers(for: clip, achievements: [:]).map(\.time), [40])
     }
 
-    func testAVersionAddedLaterIsPickedUpOnTheNextLookup() throws {
+    /// Each step changes the archive after a lookup has already cached it.
+    func testTheCachedHistoryFollowsChangesToTheArchive() throws {
         let archive = try Archive()
         defer { try? FileManager.default.removeItem(at: archive.parent) }
         let clip = try archive.clip("bg_250820_20261101_100000", timeline: "timeline_B")
-        XCTAssertTrue(SteamTimeline.markers(for: clip, achievements: [:]).isEmpty)
+        func times() -> [Double] { SteamTimeline.markers(for: clip, achievements: [:]).map(\.time) }
 
-        try index(timeline: "timeline_B", recordings: [(clip.id, 0)])
-            .write(to: archive.history.appending(path: "gamerecording-20261101-100500-dddd.pb"))
+        let first = archive.history.appending(path: "gamerecording-20261101-100500-dddd.pb")
+        try index(timeline: "timeline_B", recordings: [(clip.id, 0)]).write(to: first)
+        XCTAssertEqual(times(), [50])
+
+        // A newer version is added.
+        let second = archive.history.appending(path: "gamerecording-20261102-100500-eeee.pb")
+        try index(timeline: "timeline_B", recordings: [(clip.id, 20_000)]).write(to: second)
+        XCTAssertEqual(times(), [30])
+
+        // The newest is rewritten under the same name, with the same size.
+        try index(timeline: "timeline_B", recordings: [(clip.id, 40_000)]).write(to: second)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)],
+                                              ofItemAtPath: second.path(percentEncoded: false))
+        XCTAssertEqual(times(), [10])
+    }
+
+    /// A version that can't be read yet, such as a cloud file still
+    /// downloading, is retried on the next lookup even though nothing about
+    /// the file changed in between.
+    func testAnUnreadableVersionIsRetried() throws {
+        let archive = try Archive()
+        defer { try? FileManager.default.removeItem(at: archive.parent) }
+        let clip = try archive.clip("bg_250820_20261101_100000", timeline: "timeline_C")
+        let file = archive.history.appending(path: "gamerecording-20261101-100500-ffff.pb")
+        try index(timeline: "timeline_C", recordings: [(clip.id, 0)]).write(to: file)
+        let path = file.path(percentEncoded: false)
+
+        // chmod changes neither the modification date nor the size.
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: path)
+        XCTAssertTrue(SteamTimeline.markers(for: clip, achievements: [:]).isEmpty)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: path)
         XCTAssertEqual(SteamTimeline.markers(for: clip, achievements: [:]).map(\.time), [50])
     }
 

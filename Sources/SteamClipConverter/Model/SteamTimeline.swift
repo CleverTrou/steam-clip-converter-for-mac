@@ -100,14 +100,14 @@ enum SteamTimeline {
             .filter(isHistoryName)
             .sorted()
         guard !names.isEmpty else { return [:] }
-        return historyCache.value(for: folder, names: names) {
+        return historyCache.value(for: folder, files: names.map { folder.appending(path: $0) }) { files in
             var merged: [String: Placement] = [:]
-            for name in names {
-                // Each file goes through the same per-file cache as the
-                // current index, so adding a version re-reads only that one.
-                merged.merge(index(file: folder.appending(path: name))) { _, newer in newer }
+            var complete = true
+            for file in files {
+                guard let data = try? Data(contentsOf: file) else { complete = false; continue }
+                merged.merge(parseIndex(data)) { _, newer in newer }
             }
-            return merged
+            return (merged, complete)
         }
     }
 
@@ -124,7 +124,7 @@ enum SteamTimeline {
         }
     }
 
-    private static let historyCache = ListingCache<[String: Placement]>()
+    private static let historyCache = FolderCache<[String: Placement]>()
 
     // MARK: - timelines/<id>.json
 
@@ -312,19 +312,29 @@ final class FileCache<Value>: @unchecked Sendable {
     }
 }
 
-/// Builds a value from a folder's files once per set of file names. A
-/// folder's own modification date is not a reliable signal on every file
-/// system (cloud-synced folders among them), and the names here carry a
-/// content hash, so a changed list is a changed folder.
-final class ListingCache<Value>: @unchecked Sendable {
-    private var entries: [URL: (names: [String], value: Value)] = [:]
+/// Builds a value from several files once per state of all of them: their
+/// names, modification dates and sizes. That covers a file added, removed or
+/// rewritten in place. The folder's own modification date would not:
+/// not every file system updates it (cloud-synced folders among them), and
+/// it does not change when a file inside is rewritten.
+///
+/// `load` reports whether it read every file. A result built with a file
+/// missing is returned but not kept, so the next call tries again rather
+/// than serving a gap until something else changes.
+final class FolderCache<Value>: @unchecked Sendable {
+    private var entries: [URL: (signature: [String], value: Value)] = [:]
     private let lock = NSLock()
 
-    func value(for folder: URL, names: [String], load: () -> Value) -> Value {
+    func value(for folder: URL, files: [URL], load: ([URL]) -> (value: Value, complete: Bool)) -> Value {
+        let signature = files.map { file in
+            let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            let modified = values?.contentModificationDate?.timeIntervalSinceReferenceDate ?? -1
+            return "\(file.lastPathComponent) \(modified) \(values?.fileSize ?? -1)"
+        }
         lock.lock(); defer { lock.unlock() }
-        if let hit = entries[folder], hit.names == names { return hit.value }
-        let value = load()
-        entries[folder] = (names, value)
+        if let hit = entries[folder], hit.signature == signature { return hit.value }
+        let (value, complete) = load(files)
+        entries[folder] = complete ? (signature, value) : nil
         return value
     }
 }
