@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Archived recordings keep their chapters and timeline markers after Steam
+  drops them from its index. When `gamerecording.pb` no longer lists a
+  recording, the app now looks in `.index-history/<library>/` beside the
+  library, where a backup can keep each older version of the index. The
+  README's Timeline chapters section describes the layout.
+  ([#12](https://github.com/CleverTrou/steam-clip-converter-for-mac/pull/12))
+
 ## [1.2.0] - 2026-10-31
 
 ### Added
